@@ -1353,6 +1353,14 @@ function renderNeedsProfile(){
 }
 
 
+function renderBloqueo(titulo, texto, wa, rest){
+  const d = String(wa || '').replace(/\D/g, ''), e = s => String(s || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  app.innerHTML = '<div class="auth-wrap"><div class="card"><h3 style="margin-top:0;">' + e(titulo) + '</h3><p class="hint">' + e(texto) + '</p>' +
+    (d ? '<a class="btn" style="margin-bottom:10px" target="_blank" rel="noopener" href="https://wa.me/' + d + '?text=' + encodeURIComponent('Hola, quiero renovar Kontea para ' + (rest || 'mi restaurante') + '.') + '">Escribir por WhatsApp</a><p class="hint">+' + e(d) + '</p>' : '') +
+    '<button class="btn secondary" id="signout-btn">Cerrar sesión</button></div></div>';
+  document.getElementById('signout-btn').onclick = async () => { await sb.auth.signOut(); };
+}
+
 function showModal(html){
   const bg = document.createElement('div');
   bg.className = 'modal-bg';
@@ -1379,6 +1387,12 @@ function closeModal(){ const m = document.getElementById('modal-bg'); if(m) m.re
   async function loadMe() {
     const { data, error } = await sb.rpc('api_me');
     if (error || !data || !data.ok) { renderNeedsProfile(); return; }
+    if (data.active === false) { renderBloqueo('Tu cuenta está desactivada', 'Hablá con el administrador de tu restaurante.', ''); return; }
+    // acceso por app (Back Office de Divende): plan, nivel y último uso
+    let acc = { nivel: 'todo', bloqueada: false };
+    try { const r = await sb.rpc('api_app_entrar', { p_app: 'kontea' }); if (!r.error && r.data && r.data.ok) acc = Object.assign(acc, r.data); } catch (e) {}
+    if (acc.bloqueada) { renderBloqueo('Kontea está en pausa', 'El plan de Kontea de ' + (data.restaurant_name || 'tu restaurante') + ' venció. Para seguir usándola, hay que renovarlo.', acc.pay_whatsapp, data.restaurant_name); return; }
+    if (acc.nivel === 'ninguno') { renderBloqueo('No tenés acceso a Kontea', 'Tu cuenta no tiene permiso para hacer pedidos. Pedíselo al administrador de tu restaurante.', ''); return; }
     start(data);
   }
   async function init() {
