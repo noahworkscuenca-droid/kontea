@@ -924,7 +924,7 @@ const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
   }
   function vReview() {
     const sh = hasData(S.sup) ? S.sheets[S.sup] : null, cfg = supCfg(S.sup), g = sh ? sh.grid : { dates: [] };
-    const opts = g.dates.slice().reverse().map(d => '<option value="' + d.col + '"' + (d.col === S.col ? ' selected' : '') + '>' + esc(d.label) + '</option>').join('');
+    const opts = (S.col == null ? '<option value="" selected>Solo lo que se acabó</option>' : '') + g.dates.slice().reverse().map(d => '<option value="' + d.col + '"' + (d.col === S.col ? ' selected' : '') + '>' + esc(d.label === 'Por pedir' ? 'Por pedir (Despensy)' : d.label) + '</option>').join('');
     const rows = S.items.map((it, i) => {
       const off = !it.include || !(it.qty > 0);
       return '<div class="item-row' + (it.flags.length ? ' uncertain' : '') + (off ? ' off' : '') + '">' +
@@ -942,7 +942,7 @@ const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
       ? '<div class="stats"><div class="stat a"><b>' + n + '</b><span>por pedir</span></div><div class="stat b"><b>' + flagged + '</b><span>para revisar</span></div><div class="stat c"><b>' + suf + '</b><span>suficiente</span></div></div>'
       : '<div class="stats two"><div class="stat a"><b>' + n + '</b><span>marcados</span></div><div class="stat c"><b>' + S.items.length + '</b><span>en la lista</span></div></div>';
     const head = topWhite('tab', 'Volver a pedidos', cfg.name, (sh ? 'Revisar pedido' : 'Armar pedido') + ' · ' + esc(viaLow(cfg)) + (sh && sh.example ? ' · ejemplo' : ''),
-      sh ? '<div class="field" style="margin:0"><label for="datesel">Inventario del</label><select id="datesel" data-ch="date">' + opts + '</select></div>' : '');
+      sh ? '<div class="field" style="margin:0"><label for="datesel">' + (S.src === 'despensy' ? 'Qué pedir' : 'Inventario del') + '</label><select id="datesel" data-ch="date">' + opts + '</select></div>' : '');
     return { head, body: errBox() + stats +
       '<div class="sec-h"><h2>Productos</h2><span class="sub">' + (sh ? (sh.grid.src === 'despensy' ? (S.col == null ? 'avisos de que se acabó' : S.col === sh.grid.latestCol && sh.grid.porPedir ? 'de «Por pedir» en Despensy' : 'pedido anterior en Despensy') : 'columna «Solicitar»') : 'lista de usuales') + '</span></div>' +
       '<div class="list" id="review-list">' + (rows || '<div class="empty">' + (sh ? 'Esta fecha no tiene nada por pedir.' : 'Agregue abajo el primer producto.') + '</div>') + '</div>' +
@@ -1204,6 +1204,7 @@ const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
       const it = S.items[+t.dataset.i];
       if (t.dataset.ch === 'src') { useSource(t.value); save(); S.error = ''; if (S.src === 'despensy') loadDespensy(); else { if (S.sheetUrl) refreshFromLink(); render(); } return; }
       if (t.dataset.ch === 'date') {
+        if (t.value === '') { startOrder(S.sup, null); render(); return; }
         const g = S.sheets[S.sup] && S.sheets[S.sup].grid, col = +t.value;
         if (g && g.src === 'despensy' && !g.loaded[col]) {
           t.disabled = true;
