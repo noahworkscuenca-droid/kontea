@@ -1353,12 +1353,33 @@ function renderNeedsProfile(){
 }
 
 
-function renderBloqueo(titulo, texto, wa, rest){
-  const d = String(wa || '').replace(/\D/g, ''), e = s => String(s || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const escK = s => String(s || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+function avisoPlan(a, me){ // a los administradores: el plan vence en 5 días o menos
+  const old = document.getElementById('planbar'); if (old) old.remove();
+  if (!me || me.role !== 'admin' || !a.visible || !(a.plan_status === 'prueba' || a.plan_status === 'activo') || a.dias == null || a.dias > 5 || a.dias < 0) return;
+  try { if (sessionStorage.getItem('kt-planbar') === String(a.ends_at)) return; } catch (e) {}
+  const wa = String(a.pay_whatsapp || '').replace(/\D/g, '');
+  const d = document.createElement('div'); d.id = 'planbar'; d.setAttribute('role', 'status');
+  d.style.cssText = 'position:sticky;top:0;z-index:30;background:#FBF1E1;color:#7a4a06;border-bottom:1px solid #EBC77A;padding:10px 14px;font-size:14px;display:flex;gap:10px;align-items:center;flex-wrap:wrap';
+  d.innerHTML = '<span style="flex:1;min-width:180px"><b>' + (a.plan_status === 'prueba' ? 'Tu prueba de Kontea' : 'Tu plan de Kontea') + '</b> termina ' + (a.dias <= 1 ? 'en 24 horas o menos' : 'en ' + a.dias + ' días') + '. Renovalo para no perder el acceso.</span>' +
+    (wa ? '<a class="btn sm" target="_blank" rel="noopener" href="https://wa.me/' + wa + '?text=' + encodeURIComponent('Hola, quiero renovar Kontea para ' + (me.restaurant_name || 'mi restaurante') + '.') + '">Renovar</a>' : '') +
+    '<button type="button" class="btn secondary sm" id="pbx">Entendido</button>';
+  document.body.insertBefore(d, document.body.firstChild);
+  document.getElementById('pbx').onclick = () => { try { sessionStorage.setItem('kt-planbar', String(a.ends_at)); } catch (e) {} d.remove(); };
+}
+function renderBloqueo(titulo, texto, wa, rest, instr, renovar){
+  const d = String(wa || '').replace(/\D/g, ''), e = escK;
   app.innerHTML = '<div class="auth-wrap"><div class="card"><h3 style="margin-top:0;">' + e(titulo) + '</h3><p class="hint">' + e(texto) + '</p>' +
+    (instr ? '<p class="hint" style="white-space:pre-line">' + e(instr) + '</p>' : '') +
     (d ? '<a class="btn" style="margin-bottom:10px" target="_blank" rel="noopener" href="https://wa.me/' + d + '?text=' + encodeURIComponent('Hola, quiero renovar Kontea para ' + (rest || 'mi restaurante') + '.') + '">Escribir por WhatsApp</a><p class="hint">+' + e(d) + '</p>' : '') +
+    (renovar ? '<button class="btn secondary" id="renew-btn" style="margin-bottom:10px">Ya renové, actualizar</button>' : '') +
     '<button class="btn secondary" id="signout-btn">Cerrar sesión</button></div></div>';
   document.getElementById('signout-btn').onclick = async () => { await sb.auth.signOut(); };
+  const rb = document.getElementById('renew-btn');
+  if (rb) rb.onclick = async () => { rb.disabled = true; rb.textContent = 'Revisando…';
+    const r = await sb.rpc('api_app_entrar', { p_app: 'kontea' });
+    if (!r.error && r.data && r.data.ok && !r.data.bloqueada) location.reload();
+    else { rb.disabled = false; rb.textContent = 'Todavía no vemos la renovación. Probá de nuevo en un rato'; } };
 }
 
 function showModal(html){
@@ -1391,9 +1412,10 @@ function closeModal(){ const m = document.getElementById('modal-bg'); if(m) m.re
     // acceso por app (Back Office de Divende): plan, nivel y último uso
     let acc = { nivel: 'todo', bloqueada: false };
     try { const r = await sb.rpc('api_app_entrar', { p_app: 'kontea' }); if (!r.error && r.data && r.data.ok) acc = Object.assign(acc, r.data); } catch (e) {}
-    if (acc.bloqueada) { renderBloqueo('Kontea está en pausa', 'El plan de Kontea de ' + (data.restaurant_name || 'tu restaurante') + ' venció. Para seguir usándola, hay que renovarlo.', acc.pay_whatsapp, data.restaurant_name); return; }
+    if (acc.bloqueada) { renderBloqueo('Kontea está en pausa', 'El plan de Kontea de ' + (data.restaurant_name || 'tu restaurante') + ' venció. Para seguir usándola, hay que renovarlo.', acc.pay_whatsapp, data.restaurant_name, acc.pay_instructions, true); return; }
     if (acc.nivel === 'ninguno') { renderBloqueo('No tenés acceso a Kontea', 'Tu cuenta no tiene permiso para hacer pedidos. Pedíselo al administrador de tu restaurante.', ''); return; }
     start(data);
+    avisoPlan(acc, data);
   }
   async function init() {
     const { data } = await sb.auth.getSession();
