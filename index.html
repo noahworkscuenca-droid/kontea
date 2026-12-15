@@ -581,10 +581,11 @@ const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
   async function loadItems(grid, cols) {
     const need = cols.filter(c => !grid.loaded[c]);
     if (!need.length) return;
-    const ids = need.map(c => grid.dates.find(d => d.col === c).id);
+    const ids = [].concat(...need.map(c => { const d = grid.dates.find(x => x.col === c); return d.openIds || [d.id]; }));
     const rows = await selectAll(() => sb.from('despensy_conteo_items')
       .select('conteo_id,producto_id,nombre,pedir_cant,pedir_unidad,pedir_texto,suficiente,extra,quitado').in('conteo_id', ids).order('id'));
-    const colOf = {}; grid.dates.forEach(d => { colOf[d.id] = d.col; });
+    const colOf = {}, fOf = {}; grid.dates.forEach(d => { (d.openIds || [d.id]).forEach((id, i) => { colOf[id] = d.col; fOf[id] = d.openF ? d.openF[i] : ''; }); });
+    rows.sort((a, b) => (fOf[a.conteo_id] < fOf[b.conteo_id] ? -1 : fOf[a.conteo_id] > fOf[b.conteo_id] ? 1 : 0)); // la revisión más nueva queda de último y gana
     for (const r of rows) {
       const raw = Core.dspRaw(r); if (!raw) continue;
       const pk = r.producto_id || ('EXTRA:' + Core.key(r.nombre));
@@ -603,11 +604,12 @@ const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
     if (!sb) return;
     S.busy = true; S.dspErr = ''; if (!quiet) { S.notice = 'Leyendo Despensy…'; } render();
     try {
-      const [provs, conteos, prods, cats] = await Promise.all([
+      const [provs, conteos, prods, cats, avisos] = await Promise.all([
         selectAll(() => sb.from('despensy_proveedores').select('id,nombre,activo,supplier_id').order('id')),
-        selectAll(() => sb.from('despensy_conteos').select('id,proveedor_id,fecha,estado').order('fecha', { ascending: true }).order('id')),
+        selectAll(() => sb.from('despensy_conteos').select('id,proveedor_id,fecha,estado,created_at').order('fecha', { ascending: true }).order('id')),
         selectAll(() => sb.from('despensy_productos').select('id,proveedor_id,nombre,categoria,unidad_compra,orden,activo').order('id')),
-        selectAll(() => sb.from('pedidos_catalogo').select('despensy_producto_id,supplier_id,nombre_tienda,codigo_tienda,url,notas,sustituto_codigo,sustituto_nombre').order('id')).catch(() => [])
+        selectAll(() => sb.from('pedidos_catalogo').select('despensy_producto_id,supplier_id,nombre_tienda,codigo_tienda,url,notas,sustituto_codigo,sustituto_nombre,cantidad_usual,unidad_usual').order('id')).catch(() => []),
+        selectAll(() => sb.from('despensy_avisos').select('id,proveedor_id,producto_id,urgencia,nota,creado_por_nombre,created_at').is('cerrado_at', null).order('id')).catch(() => [])
       ]);
       const tienda = {}; cats.forEach(x => { tienda[x.despensy_producto_id] = x; });
       const pend = await sb.from('pedidos_pendientes').select('id,proveedor_id,despensy_producto_id,nombre,cantidad,unidad,motivo,origen').eq('estado', 'pendiente').order('created_at');
@@ -628,8 +630,9 @@ const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
         if (pv.activo === false) continue;
         const mine = conteos.filter(c => c.proveedor_id === pv.id);
         const ok = mine.filter(c => c.estado === 'aprobado').slice(-DSP_DATES);
-        const last = mine[mine.length - 1];
-        const pending = last && last.estado !== 'aprobado' ? { fecha: last.fecha, estado: last.estado } : null;
+        // Lo que está en «Por pedir» de Despensy: revisiones abiertas (aún no marcadas «Ya lo pedí»)
+        const open = mine.filter(c => c.estado !== 'aprobado').sort((a, b) => ((a.fecha + (a.created_at || '')) < (b.fecha + (b.created_at || '')) ? -1 : 1));
+        const pending = null;
         const k = supKey(pv.nombre), sup = supById[pv.supplier_id] || null;
         // Ajustes por defecto desde el catálogo compartido de proveedores (Ticksy)
         const fresh = !S.cfg[k];
@@ -652,11 +655,15 @@ const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
         });
         const grid = { supplier: pv.nombre, src: 'despensy', provId: pv.id, supplierId: pv.supplier_id, keyToPid, products: [], byId: {}, info, loaded: {}, pending,
           dates: ok.map((x, i) => ({ col: i, id: x.id, fecha: x.fecha, label: fechaCorta(x.fecha) })), latestCol: ok.length - 1 };
-        dsp[k] = { grid, loadedAt: Date.now(), example: false, pending, fecha: ok.length ? ok[ok.length - 1].fecha : null };
-        if (ok.length) latest.push([grid, ok.length - 1]);
+        if (open.length) { const f = open[open.length - 1].fecha; grid.dates.push({ col: ok.length, id: 'OPEN', openIds: open.map(x => x.id), openF: open.map(x => x.fecha + (x.created_at || '')), fecha: f, label: 'Por pedir' }); grid.latestCol = ok.length; }
+        grid.porPedir = !!open.length; grid.openIds = open.map(x => x.id);
+        dsp[k] = { grid, loadedAt: Date.now(), example: false, pending, fecha: grid.dates.length ? grid.dates[grid.dates.length - 1].fecha : null };
+        if (open.length) latest.push([grid, grid.latestCol]);
       }
       // Solo se descargan las líneas del último conteo aprobado de cada proveedor; las fechas viejas, al elegirlas.
       await Promise.all(latest.map(([g, c]) => loadItems(g, [c])));
+      S.av = {};
+      (avisos || []).forEach(a => { const pv = S.dspProvs[a.proveedor_id]; if (!pv || pv.activo === false) return; const x = info[a.producto_id]; if (!x) return; const k = supKey(pv.nombre); (S.av[k] = S.av[k] || []).push(Object.assign({ nombre: x.nombre, unidad_compra: x.unidad_compra }, a)); });
       S.pend = {};
       ((pend && pend.data) || []).forEach(x => { const pv = S.dspProvs[x.proveedor_id]; if (!pv) return; const k = supKey(pv.nombre); (S.pend[k] = S.pend[k] || []).push(x); });
       for (const k of Object.keys(S.dsp)) delete S.dsp[k];
@@ -726,7 +733,9 @@ const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
   function startOrder(k, col) {
     const sh = hasData(k) ? S.sheets[k] : null, cfg = supCfg(k);
     S.sup = k; S.mode = cfg.channel;
-    if (sh) {
+    if (sh && S.src === 'despensy' && !sh.grid.porPedir && col == null) {
+      S.col = null; S.items = []; // nada en «Por pedir»: no se repite un pedido ya hecho
+    } else if (sh) {
       S.col = col == null ? sh.grid.latestCol : col;
       S.items = Core.buildOrder(sh.grid, S.col, Object.assign({}, cfg, { channel: S.mode }));
     } else {
@@ -747,7 +756,30 @@ const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
       S.items.push({ key: 'PEND:' + p.id, pendId: p.id, sheetName: '', name: Core.sentence(nm), qty: +p.cantidad || 1, unit: p.unidad || '', note: '', code: '', alt: '', url: '',
         flags: [p.motivo || 'Pasado desde otro proveedor.'], include: true, raw: '', usual: false });
     }
+    const URG = { hoy: 'para hoy', semana: 'esta semana', cuando: 'cuando se pueda' };
+    for (const a of (S.av && S.av[k]) || []) {
+      const ya = S.items.find(i => Core.key(i.sheetName || i.name) === Core.key(a.nombre));
+      const msg = 'Avisaron en Despensy que se acabó (' + (URG[a.urgencia] || a.urgencia) + ')' + (a.nota ? ': ' + a.nota : '') + '.';
+      if (ya) { ya.avisoIds = (ya.avisoIds || []).concat(a.id); ya.flags = ya.flags.concat(msg); continue; }
+      const t = (S.tienda && S.tienda[a.producto_id]) || {};
+      const usual = +t.cantidad_usual || 0;
+      S.items.push({ key: 'AV:' + a.id, avisoIds: [a.id], sheetName: a.nombre, name: t.nombre_tienda || Core.sentence(a.nombre), qty: usual || 1, unit: (usual && t.unidad_usual) || a.unidad_compra || '', note: t.notas || '', code: t.codigo_tienda || '', alt: t.sustituto_codigo || '', url: t.url || '',
+        flags: [msg + (usual ? ' Puse la cantidad de siempre.' : ' Revisá la cantidad.')], include: true, raw: '', usual: false });
+    }
     S.view = 'review'; S.notice = ''; S.error = '';
+  }
+  // «Ya lo pedí»: queda marcado en Despensy igual que si lo hubieran hecho allá
+  async function yaLoPedi() {
+    const sh = S.sheets[S.sup], g = sh && sh.grid, ids = (g && g.openIds) || [];
+    const av = [].concat(...S.items.filter(i => i.include && i.qty > 0 && i.avisoIds).map(i => i.avisoIds));
+    if (!sb || S.src !== 'despensy' || (!ids.length && !av.length)) { S.view = 'pedidos'; render(); return; }
+    const now = new Date().toISOString(), nm = (ME && ME.name) || '';
+    let u = null; try { u = (await sb.auth.getUser()).data.user; } catch (e) {}
+    if (av.length) { const r = await sb.from('despensy_avisos').update({ cerrado_at: now, cerrado_por_nombre: nm }).in('id', av); if (r.error) { S.error = 'No se pudo marcar en Despensy. Intente de nuevo.'; render(); return; } }
+    if (ids.length) { const r = await sb.from('despensy_conteos').update({ estado: 'aprobado', aprobado_por: u && u.id, aprobado_por_nombre: nm, aprobado_at: now, updated_at: now }).in('id', ids); if (r.error) { S.error = 'No se pudo marcar en Despensy. Intente de nuevo.'; render(); return; }
+      sb.from('despensy_cambios').insert({ conteo_id: ids[ids.length - 1], autor_nombre: nm, accion: 'hizo el pedido (desde Kontea)' }).then(() => {}); }
+    S.notice = 'Listo: en Despensy quedó como pedido por ' + nm + '.'; S.view = 'pedidos';
+    await loadDespensy(true); S.notice = 'Listo: en Despensy quedó como pedido por ' + nm + '.'; render();
   }
   const hasData = k => !!(S.sheets[k] && S.sheets[k].grid.dates.length);
   // Lo pasado desde otro proveedor queda «usado» cuando se envía el pedido
@@ -788,20 +820,22 @@ const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
     return Object.keys(S.cfg).map(k => {
       const sh = hasData(k) ? S.sheets[k] : null, cfg = supCfg(k), g = sh ? sh.grid : null;
       const age = sh && sh.fecha ? diasDesde(sh.fecha) : null;
-      const items = (g ? Core.buildOrder(g, g.latestCol, cfg).filter(i => i.include && i.qty > 0) : []).concat(S.pend[k] || []);
+      const items = (g && (S.src !== 'despensy' || g.porPedir) ? Core.buildOrder(g, g.latestCol, cfg).filter(i => i.include && i.qty > 0) : []).concat(S.pend[k] || []);
+      const nAv = ((S.av && S.av[k]) || []).filter(a => !items.some(i => Core.key(i.sheetName || i.name || i.nombre || '') === Core.key(a.nombre))).length;
+      for (let j = 0; j < nAv; j++) items.push({});
       return { k, sh, cfg, g, age, pending: S.sheets[k] && S.sheets[k].pending, items, nPend: (S.pend[k] || []).length };
     }).sort((a, b) => S.src !== 'despensy' ? 0 : ((a.g ? 0 : 1) - (b.g ? 0 : 1)) || ((a.sh && a.sh.fecha || '') < (b.sh && b.sh.fecha || '') ? 1 : -1));
   }
   const RECENT = 21; // días: un conteo más viejo no se propone como pedido del día
   function vPedidos() {
     const per = suppliersInfo();
-    const best = per.filter(p => p.g && p.items.length && (p.age == null || p.age <= RECENT)).sort((a, b) => b.items.length - a.items.length)[0];
-    const hero = best ? '<section class="hero"><span class="eyebrow">' + (best.sh.example ? 'Ejemplo · listo para pedir' : 'Listo para pedir') + '</span>' +
+    const best = per.filter(p => (p.g || S.src === 'despensy') && p.items.length && (S.src === 'despensy' || p.age == null || p.age <= RECENT)).sort((a, b) => b.items.length - a.items.length)[0];
+    const hero = best ? '<section class="hero"><span class="eyebrow">' + (best.sh && best.sh.example ? 'Ejemplo · listo para pedir' : 'Listo para pedir') + '</span>' +
       '<div style="display:flex;flex-direction:column;gap:4px"><span class="hname">' + esc(best.cfg.name) + '</span>' +
-      '<span class="hsub">' + best.items.length + ' productos · inventario del ' + esc(shortDate(dateLabel(best.g, best.g.latestCol))) + ' · ' + esc(viaLow(best.cfg)) + '</span></div>' +
+      '<span class="hsub">' + best.items.length + ' productos · ' + (best.g ? (S.src === 'despensy' ? 'de «Por pedir» en Despensy' : 'inventario del ' + esc(shortDate(dateLabel(best.g, best.g.latestCol)))) : 'se acabó') + ' · ' + esc(viaLow(best.cfg)) + '</span></div>' +
       '<button type="button" class="btn white" data-act="order" data-k="' + esc(best.k) + '">Revisar pedido</button></section>' : '';
     const sheet = S.src === 'despensy'
-      ? '<div class="notice"><span class="nic">' + SVG(IC.box, 20) + '</span><span class="ntx">Inventario desde Despensy · conteos aprobados</span>' +
+      ? '<div class="notice"><span class="nic">' + SVG(IC.box, 20) + '</span><span class="ntx">Desde Despensy · lo que está en «Por pedir»</span>' +
         '<button type="button" class="btn secondary sm" data-act="refresh"' + (S.busy ? ' disabled' : '') + '>' + SVG(IC.ref, 16) + (S.busy ? 'Leyendo…' : 'Actualizar') + '</button></div>' +
         (S.dspErr ? '<div class="error-box" role="alert">' + esc(S.dspErr) + '</div>' : '')
       : S.sheetUrl
@@ -811,11 +845,10 @@ const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
         '<button type="button" class="btn secondary sm" data-act="tab" data-t="hoja">Conectar</button></div>';
     const rows = per.map(p => {
       const dsp = S.src === 'despensy';
-      const st = p.pending ? '<span class="pill ex">Conteo en revisión</span>'
-        : !p.g ? '<span class="pill no">' + (dsp ? 'Sin conteo' : 'Sin hoja') + '</span>'
-        : p.sh.example ? '<span class="pill ex">Ejemplo</span>'
-        : dsp ? (p.age > RECENT ? '<span class="pill no">Conteo viejo</span>' : '<span class="pill ok">Aprobado</span>') : '<span class="pill ok">Hoja cargada</span>';
-      const sub = esc(via(p.cfg)) + (p.g ? ' · inventario ' + esc(shortDate(dateLabel(p.g, p.g.latestCol))) : ' · desde usuales (' + p.cfg.usuals.length + ')') +
+      const st = dsp ? (p.items.length ? '<span class="pill ok">Por pedir</span>' : '')
+        : !p.g ? '<span class="pill no">Sin hoja</span>'
+        : p.sh.example ? '<span class="pill ex">Ejemplo</span>' : '<span class="pill ok">Hoja cargada</span>';
+      const sub = esc(via(p.cfg)) + (dsp ? (p.items.length ? '' : ' · nada por pedir') : p.g ? ' · inventario ' + esc(shortDate(dateLabel(p.g, p.g.latestCol))) : ' · desde usuales (' + p.cfg.usuals.length + ')') +
         (p.pending ? ' · el del ' + esc(fechaCorta(p.pending.fecha)) + ' falta aprobarlo en Despensy' : '') +
         (p.nPend ? ' · ' + p.nPend + ' pasado' + (p.nPend > 1 ? 's' : '') + ' de otro proveedor' : '');
       return '<button type="button" class="li" data-act="order" data-k="' + esc(p.k) + '"><span class="ini' + (p.g ? '' : ' grey') + '">' + esc(iniOf(p.cfg.name)) + '</span>' +
@@ -891,7 +924,7 @@ const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
   }
   function vReview() {
     const sh = hasData(S.sup) ? S.sheets[S.sup] : null, cfg = supCfg(S.sup), g = sh ? sh.grid : { dates: [] };
-    const opts = g.dates.slice().reverse().map(d => '<option value="' + d.col + '"' + (d.col === S.col ? ' selected' : '') + '>' + esc(d.label) + '</option>').join('');
+    const opts = (S.col == null ? '<option value="" selected>Solo lo que se acabó</option>' : '') + g.dates.slice().reverse().map(d => '<option value="' + d.col + '"' + (d.col === S.col ? ' selected' : '') + '>' + esc(d.label === 'Por pedir' ? 'Por pedir (Despensy)' : d.label) + '</option>').join('');
     const rows = S.items.map((it, i) => {
       const off = !it.include || !(it.qty > 0);
       return '<div class="item-row' + (it.flags.length ? ' uncertain' : '') + (off ? ' off' : '') + '">' +
@@ -909,9 +942,9 @@ const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
       ? '<div class="stats"><div class="stat a"><b>' + n + '</b><span>por pedir</span></div><div class="stat b"><b>' + flagged + '</b><span>para revisar</span></div><div class="stat c"><b>' + suf + '</b><span>suficiente</span></div></div>'
       : '<div class="stats two"><div class="stat a"><b>' + n + '</b><span>marcados</span></div><div class="stat c"><b>' + S.items.length + '</b><span>en la lista</span></div></div>';
     const head = topWhite('tab', 'Volver a pedidos', cfg.name, (sh ? 'Revisar pedido' : 'Armar pedido') + ' · ' + esc(viaLow(cfg)) + (sh && sh.example ? ' · ejemplo' : ''),
-      sh ? '<div class="field" style="margin:0"><label for="datesel">Inventario del</label><select id="datesel" data-ch="date">' + opts + '</select></div>' : '');
+      sh ? '<div class="field" style="margin:0"><label for="datesel">' + (S.src === 'despensy' ? 'Qué pedir' : 'Inventario del') + '</label><select id="datesel" data-ch="date">' + opts + '</select></div>' : '');
     return { head, body: errBox() + stats +
-      '<div class="sec-h"><h2>Productos</h2><span class="sub">' + (sh ? (sh.grid.src === 'despensy' ? 'conteo aprobado en Despensy' : 'columna «Solicitar»') : 'lista de usuales') + '</span></div>' +
+      '<div class="sec-h"><h2>Productos</h2><span class="sub">' + (sh ? (sh.grid.src === 'despensy' ? (S.col == null ? 'avisos de que se acabó' : S.col === sh.grid.latestCol && sh.grid.porPedir ? 'de «Por pedir» en Despensy' : 'pedido anterior en Despensy') : 'columna «Solicitar»') : 'lista de usuales') + '</span></div>' +
       '<div class="list" id="review-list">' + (rows || '<div class="empty">' + (sh ? 'Esta fecha no tiene nada por pedir.' : 'Agregue abajo el primer producto.') + '</div>') + '</div>' +
       '<div class="card"><h3>Agregar producto</h3><div class="add-grid">' +
       '<input type="text" id="addname" placeholder="Producto" aria-label="Producto nuevo">' +
@@ -950,7 +983,8 @@ const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
     }
     const head = topWhite('back', 'Volver a revisar', (S.mode === 'whatsapp' ? 'Mensaje para ' : 'Lista para ') + cfg.name,
       items.length + ' productos' + (sh ? ' · inventario del ' + esc(shortDate(dateLabel(sh.grid, S.col))) : ''), seg);
-    return { head, body: errBox() + body, bar: '<div class="bar">' + bar + '</div>' };
+    const ya = S.src === 'despensy' ? '<button type="button" class="btn secondary" data-act="yalopedi">Ya lo pedí · marcar en Despensy</button>' : '';
+    return { head, body: errBox() + body + ya, bar: '<div class="bar">' + bar + '</div>' };
   }
   /* ---------- lo que faltó en la tienda (vuelve del favorito) ---------- */
   function leerFaltantes() {
@@ -1139,6 +1173,7 @@ const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
     if (a === 'copylist') { marcarPendientes(); return copy(Core.buildList(S.items), 'Lista copiada.'); }
     if (a === 'tocart' || a === 'sendwa') { marcarPendientes(); return; }
     if (a === 'favhelp') return openFavHelp();
+    if (a === 'yalopedi') { b.disabled = true; return yaLoPedi(); }
     if (a === 'fpasar') { b.disabled = true; return faltPasar(i, +b.dataset.j); }
     if (a === 'fsust') { b.disabled = true; return faltSust(i, +b.dataset.j); }
     if (a === 'fomit') { S.faltantes.rows[i].estado = 'Omitido.'; return render(); }
@@ -1169,6 +1204,7 @@ const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
       const it = S.items[+t.dataset.i];
       if (t.dataset.ch === 'src') { useSource(t.value); save(); S.error = ''; if (S.src === 'despensy') loadDespensy(); else { if (S.sheetUrl) refreshFromLink(); render(); } return; }
       if (t.dataset.ch === 'date') {
+        if (t.value === '') { startOrder(S.sup, null); render(); return; }
         const g = S.sheets[S.sup] && S.sheets[S.sup].grid, col = +t.value;
         if (g && g.src === 'despensy' && !g.loaded[col]) {
           t.disabled = true;
@@ -1317,6 +1353,14 @@ function renderNeedsProfile(){
 }
 
 
+function renderBloqueo(titulo, texto, wa, rest){
+  const d = String(wa || '').replace(/\D/g, ''), e = s => String(s || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  app.innerHTML = '<div class="auth-wrap"><div class="card"><h3 style="margin-top:0;">' + e(titulo) + '</h3><p class="hint">' + e(texto) + '</p>' +
+    (d ? '<a class="btn" style="margin-bottom:10px" target="_blank" rel="noopener" href="https://wa.me/' + d + '?text=' + encodeURIComponent('Hola, quiero renovar Kontea para ' + (rest || 'mi restaurante') + '.') + '">Escribir por WhatsApp</a><p class="hint">+' + e(d) + '</p>' : '') +
+    '<button class="btn secondary" id="signout-btn">Cerrar sesión</button></div></div>';
+  document.getElementById('signout-btn').onclick = async () => { await sb.auth.signOut(); };
+}
+
 function showModal(html){
   const bg = document.createElement('div');
   bg.className = 'modal-bg';
@@ -1343,6 +1387,12 @@ function closeModal(){ const m = document.getElementById('modal-bg'); if(m) m.re
   async function loadMe() {
     const { data, error } = await sb.rpc('api_me');
     if (error || !data || !data.ok) { renderNeedsProfile(); return; }
+    if (data.active === false) { renderBloqueo('Tu cuenta está desactivada', 'Hablá con el administrador de tu restaurante.', ''); return; }
+    // acceso por app (Back Office de Divende): plan, nivel y último uso
+    let acc = { nivel: 'todo', bloqueada: false };
+    try { const r = await sb.rpc('api_app_entrar', { p_app: 'kontea' }); if (!r.error && r.data && r.data.ok) acc = Object.assign(acc, r.data); } catch (e) {}
+    if (acc.bloqueada) { renderBloqueo('Kontea está en pausa', 'El plan de Kontea de ' + (data.restaurant_name || 'tu restaurante') + ' venció. Para seguir usándola, hay que renovarlo.', acc.pay_whatsapp, data.restaurant_name); return; }
+    if (acc.nivel === 'ninguno') { renderBloqueo('No tenés acceso a Kontea', 'Tu cuenta no tiene permiso para hacer pedidos. Pedíselo al administrador de tu restaurante.', ''); return; }
     start(data);
   }
   async function init() {
